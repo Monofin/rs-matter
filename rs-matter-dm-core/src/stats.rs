@@ -70,6 +70,16 @@ pub trait ImStats: MaybeSendSync {
     /// A single-waiter notification: exactly one task should wait on it.
     fn wait_report_failed(&self) -> impl Future<Output = ()> + MaybeSend;
 
+    /// Wait until every subscriber has been sent every attribute change
+    /// notified before the call, except a subscriber whose last report could
+    /// not be delivered.
+    ///
+    /// A bridge uses it to let subscribers receive a new endpoint's attributes
+    /// before the endpoint is listed in a `Descriptor::PartsList`: a
+    /// controller may build its view of an endpoint as soon as it sees it
+    /// listed.
+    fn wait_changes_reported(&self) -> impl Future<Output = ()> + MaybeSend;
+
     /// The earliest point at which a subscription needs a report to keep alive,
     /// or `None` without subscriptions.
     ///
@@ -93,6 +103,10 @@ where
 
     async fn wait_report_failed(&self) {
         (**self).wait_report_failed().await
+    }
+
+    async fn wait_changes_reported(&self) {
+        (**self).wait_changes_reported().await
     }
 
     fn next_keep_alive_at(&self) -> Option<Instant> {

@@ -1792,6 +1792,10 @@ where
         self.state.subscriptions().wait_report_failed().await
     }
 
+    async fn wait_changes_reported(&self) {
+        self.state.subscriptions().wait_changes_reported().await
+    }
+
     fn next_keep_alive_at(&self) -> Option<Instant> {
         self.state.subscriptions().next_keep_alive_at()
     }

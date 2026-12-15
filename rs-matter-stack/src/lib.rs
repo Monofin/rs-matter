@@ -50,7 +50,7 @@ use rs_matter_dm::networks::wireless::NetCtlState;
 use rs_matter_dm::networks::NetChangeNotif;
 use rs_matter_dm_core::persist::{KvBlobStore, KvBlobStoreAccess, NETWORKS_KEY};
 use rs_matter_dm_core::{AttrChangeNotifier, AttrId, ClusterId, DataModel, EndptId};
-use rs_matter_im::{InteractionModel, InteractionModelState};
+use rs_matter_im::{InteractionModel, InteractionModelState, ReportDataHandler};
 use rs_matter_node::{DevCommData, Matter, MATTER_PORT};
 use rs_matter_pairing::qr::QrTextType;
 use rs_matter_pairing::DiscoveryCapabilities;
@@ -266,14 +266,15 @@ const MAX_BUSY_RESPONDERS: usize = 2;
 type StackBuffers = MatterBuffers<MAX_IM_BUFFERS, MAX_LARGE_IM_BUFFERS>;
 
 /// The `InteractionModel` specialization run by `MatterStack`.
-pub type MatterStackInteractionModel<'a, C, H, K> = InteractionModel<
+pub type MatterStackInteractionModel<'a, C, H, K, R = ()> = InteractionModel<
     'a,
     C,
     StackBuffers,
     H,
     K,
-    // The accessory role: inbound `ReportData` is disowned.
-    (),
+    // The accessory role (`()`) disowns inbound `ReportData`; a controller
+    // passes its own consumer of the reports of its subscriptions.
+    R,
     MAX_SUBSCRIPTIONS,
     EVENTS_RINGBUF_SIZE,
 >;
@@ -500,7 +501,7 @@ where
 
         // Reset the events counter so we don't carry a stale watermark across a
         // factory reset (Matter Core spec R1.5.1, §7.14.1.1).
-        self.im(crypto, handler, &kv).factory_reset().await
+        self.im(crypto, handler, &kv, ()).factory_reset().await
     }
 
     /// Run the startup sequence of the stack: re-hydrate the persisted state and
@@ -929,30 +930,39 @@ where
     }
 
     #[inline(always)]
-    fn im<C, H, K>(&self, crypto: C, handler: H, kv: K) -> MatterStackInteractionModel<'_, C, H, K>
+    fn im<C, H, K, R>(
+        &self,
+        crypto: C,
+        handler: H,
+        kv: K,
+        reports: R,
+    ) -> MatterStackInteractionModel<'_, C, H, K, R>
     where
         C: Crypto,
         H: DataModel,
         K: KvBlobStoreAccess,
+        R: ReportDataHandler,
     {
-        MatterStackInteractionModel::new(
+        MatterStackInteractionModel::new_with_reports(
             self.matter(),
             crypto,
             &self.buffers,
             handler,
             kv,
+            reports,
             &self.state,
         )
     }
 
-    async fn run_im<C, H, K>(
+    async fn run_im<C, H, K, R>(
         &self,
-        im: &MatterStackInteractionModel<'_, C, H, K>,
+        im: &MatterStackInteractionModel<'_, C, H, K, R>,
     ) -> Result<(), Error>
     where
         C: Crypto,
         H: DataModel,
         K: KvBlobStoreAccess,
+        R: ReportDataHandler,
     {
         // TODO
         // Reset the Matter transport buffers and all sessions first
@@ -966,14 +976,15 @@ where
         select(&mut responder, &mut im_job).coalesce().await
     }
 
-    async fn run_im_with_bump<C, H, K>(
+    async fn run_im_with_bump<C, H, K, R>(
         &self,
-        im: &MatterStackInteractionModel<'_, C, H, K>,
+        im: &MatterStackInteractionModel<'_, C, H, K, R>,
     ) -> Result<(), Error>
     where
         C: Crypto,
         H: DataModel,
         K: KvBlobStoreAccess,
+        R: ReportDataHandler,
     {
         // TODO
         // Reset the Matter transport buffers and all sessions first
@@ -994,14 +1005,15 @@ where
     ///
     /// `BasicInformation::StartUp` is emitted by `InteractionModel::run` itself,
     /// once per process lifetime.
-    async fn startup_im<C, H, K>(
+    async fn startup_im<C, H, K, R>(
         &self,
-        im: &MatterStackInteractionModel<'_, C, H, K>,
+        im: &MatterStackInteractionModel<'_, C, H, K, R>,
     ) -> Result<(), Error>
     where
         C: Crypto,
         H: DataModel,
         K: KvBlobStoreAccess,
+        R: ReportDataHandler,
     {
         if self.im_hydrated.lock(|hydrated| hydrated.replace(true)) {
             return Ok(());
@@ -1010,14 +1022,15 @@ where
         im.startup().await
     }
 
-    async fn run_responder<C, H, K>(
+    async fn run_responder<C, H, K, R>(
         &self,
-        im: &MatterStackInteractionModel<'_, C, H, K>,
+        im: &MatterStackInteractionModel<'_, C, H, K, R>,
     ) -> Result<(), Error>
     where
         C: Crypto,
         H: DataModel,
         K: KvBlobStoreAccess,
+        R: ReportDataHandler,
     {
         let responder = DefaultResponder::new(im);
 
@@ -1028,14 +1041,15 @@ where
         Ok(())
     }
 
-    async fn run_responder_with_bump<C, H, K>(
+    async fn run_responder_with_bump<C, H, K, R>(
         &self,
-        im: &MatterStackInteractionModel<'_, C, H, K>,
+        im: &MatterStackInteractionModel<'_, C, H, K, R>,
     ) -> Result<(), Error>
     where
         C: Crypto,
         H: DataModel,
         K: KvBlobStoreAccess,
+        R: ReportDataHandler,
     {
         let responder = DefaultResponder::new(im);
 

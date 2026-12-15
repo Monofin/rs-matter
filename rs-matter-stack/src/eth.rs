@@ -26,6 +26,7 @@ use rs_matter_dm::networks::NetChangeNotif;
 use rs_matter_dm::root_endpoint;
 use rs_matter_dm_core::persist::KvBlobStoreAccess;
 use rs_matter_dm_core::{DataModel, Endpoint};
+use rs_matter_im::ReportDataHandler;
 use rs_matter_transport::network::NoNetwork;
 use rs_matter_utils::error::Error;
 use rs_matter_utils::futures::{select4, Coalesce};
@@ -170,7 +171,7 @@ where
     /// - `options` - the optional settings: `()` for the defaults, a `UserTask`, or an `Options`
     pub async fn run_eth<N, C, H, K, O>(
         &self,
-        mut ethernet: N,
+        ethernet: N,
         crypto: C,
         handler: H,
         kv: K,
@@ -181,6 +182,29 @@ where
         C: Crypto,
         H: DataModel,
         K: KvBlobStoreAccess,
+        O: RunOptions,
+    {
+        self.run_eth_with_reports(ethernet, crypto, handler, kv, (), options)
+            .await
+    }
+
+    /// As [`Self::run_eth`], for a node that is also a controller: `reports`
+    /// consumes the `ReportData` of the subscriptions this node made to others.
+    pub async fn run_eth_with_reports<N, C, H, K, R, O>(
+        &self,
+        mut ethernet: N,
+        crypto: C,
+        handler: H,
+        kv: K,
+        reports: R,
+        options: O,
+    ) -> Result<(), Error>
+    where
+        N: EthernetDriver,
+        C: Crypto,
+        H: DataModel,
+        K: KvBlobStoreAccess,
+        R: ReportDataHandler,
         O: RunOptions,
     {
         let _lock = self.run_lock.lock().await;
@@ -204,6 +228,7 @@ where
                 crypto,
                 handler,
                 &kv,
+                reports,
                 &gen_diag,
                 &comm_policy,
                 user
@@ -214,12 +239,13 @@ where
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_ethernet<'t, N, C, H, K, X>(
+    fn run_ethernet<'t, N, C, H, K, R, X>(
         &'t self,
         ethernet: &'t mut N,
         crypto: C,
         handler: H,
         kv: K,
+        reports: R,
         gen_diag: &'t dyn GenDiag,
         comm_policy: &'t dyn CommPolicy,
         user: X,
@@ -229,6 +255,7 @@ where
         C: Crypto + 't,
         H: DataModel + 't,
         K: KvBlobStoreAccess + 't,
+        R: ReportDataHandler + 't,
         X: UserTask + 't,
     {
         EthernetDriver::run(
@@ -240,19 +267,21 @@ where
                 crypto,
                 handler,
                 kv,
+                reports,
                 user_task: user,
             },
         )
     }
 }
 
-struct MatterStackEthernetTask<'a, const B: usize, S, E, C, H, K, X>
+struct MatterStackEthernetTask<'a, const B: usize, S, E, C, H, K, R, X>
 where
     S: StackNetwork,
     E: Embedding,
     C: Crypto,
     H: DataModel,
     K: KvBlobStoreAccess,
+    R: ReportDataHandler,
     X: UserTask,
 {
     stack: &'a MatterStack<'a, B, S, E>,
@@ -261,17 +290,19 @@ where
     crypto: C,
     handler: H,
     kv: K,
+    reports: R,
     user_task: X,
 }
 
-impl<const B: usize, S, E, C, H, K, X> EthernetTask
-    for MatterStackEthernetTask<'_, B, S, E, C, H, K, X>
+impl<const B: usize, S, E, C, H, K, R, X> EthernetTask
+    for MatterStackEthernetTask<'_, B, S, E, C, H, K, R, X>
 where
     S: StackNetwork,
     E: Embedding,
     C: Crypto,
     H: DataModel,
     K: KvBlobStoreAccess,
+    R: ReportDataHandler,
     X: UserTask,
 {
     async fn run<N, I, D, M>(
@@ -304,9 +335,12 @@ where
             &self.handler,
             self.crypto.weak_rand()?,
         );
-        let im = self
-            .stack
-            .im(&self.crypto, (&self.handler, combined), &self.kv);
+        let im = self.stack.im(
+            &self.crypto,
+            (&self.handler, combined),
+            &self.kv,
+            &self.reports,
+        );
 
         let mut net_task = pin_alloc!(
             self.stack.bump,

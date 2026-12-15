@@ -121,6 +121,9 @@ pub struct Subscriptions<const N: usize = DEFAULT_MAX_SUBSCRIPTIONS> {
     /// background replaces it (see [`Self::replace`]).
     /// One waiter per report in flight.
     report_replaced: MultiNotification,
+    /// Signalled whenever a report completes or a subscription is removed.
+    /// Any number of waiters (see [`Self::wait_changes_reported`]).
+    reported: MultiNotification,
 }
 
 impl<const N: usize> Subscriptions<N> {
@@ -133,6 +136,7 @@ impl<const N: usize> Subscriptions<N> {
             notification: Notification::new(),
             report_failed: Notification::new(),
             report_replaced: MultiNotification::new(),
+            reported: MultiNotification::new(),
         }
     }
 
@@ -144,6 +148,7 @@ impl<const N: usize> Subscriptions<N> {
             notification <- Notification::init(),
             report_failed <- Notification::init(),
             report_replaced <- MultiNotification::init(),
+            reported <- MultiNotification::init(),
         })
     }
 
@@ -158,6 +163,48 @@ impl<const N: usize> Subscriptions<N> {
     /// re-establishes it rather than waiting for the device to next wake up.
     pub async fn wait_report_failed(&self) {
         self.report_failed.wait().await
+    }
+
+    /// Wait until every subscription has reported every attribute change
+    /// recorded before this call, or has stopped receiving reports.
+    ///
+    /// A subscription whose last report could not be delivered does not hold
+    /// the wait up: its subscriber is not listening, and it is reported to
+    /// again (from the same watermark) when it answers. A subscription created
+    /// after the call starts with a priming report and is not waited on
+    /// either.
+    ///
+    /// A node uses it to order what subscribers see across reports: for
+    /// example a bridge that adds an endpoint lets every subscriber receive the
+    /// new endpoint's attributes before it lists the endpoint in a
+    /// `Descriptor::PartsList`, as a controller may build its view of the
+    /// endpoint as soon as it sees it listed.
+    pub async fn wait_changes_reported(&self) {
+        let (target, waiting_for) = self.state.lock(|state| {
+            let state = state.borrow();
+            (
+                state.changed_attrs.watermark(),
+                state.subscription_ids_behind(state.changed_attrs.watermark()),
+            )
+        });
+
+        loop {
+            // Registered before the check, so a report in between is not missed
+            let notified = self.reported.wait();
+
+            let done = self.state.lock(|state| {
+                let state = state.borrow();
+                waiting_for
+                    .iter()
+                    .all(|id| !state.subscription_ids_behind(target).contains(id))
+            });
+
+            if done {
+                break;
+            }
+
+            notified.await;
+        }
     }
 
     /// Whether subscription persistence is compiled in.
@@ -493,6 +540,7 @@ impl<const N: usize> Subscriptions<N> {
 
         if removed {
             self.notification.notify();
+            self.reported.notify();
         }
 
         removed
@@ -679,7 +727,9 @@ impl<const N: usize> Subscriptions<N> {
 
         self.with(report.subscriptions_buffers, |state, buffers| {
             state.report_complete(sub, buf, buffers, keep)
-        })
+        });
+
+        self.reported.notify();
     }
 
     fn with<'a, F, R>(&self, buffers: &SubscriptionsBuffers<'a, N>, f: F) -> R
@@ -1236,6 +1286,29 @@ impl<const N: usize> SubscriptionsInner<N> {
         self.reporting
             .iter()
             .any(|in_flight| in_flight.same_peer(sub))
+    }
+
+    /// The IDs of the subscriptions - in the table or being reported on - that
+    /// have not yet reported the change with ID `target` and whose last report
+    /// was delivered.
+    fn subscription_ids_behind(&self, target: u64) -> Vec<u32, N> {
+        let mut ids = Vec::new();
+        let behind =
+            |sub: &Subscription| sub.max_seen_attr_change_id < target && sub.fail_count == 0;
+        for sub in self.subscriptions.iter() {
+            if behind(sub) {
+                let _ = ids.push(sub.ids.id);
+            }
+        }
+        for in_flight in self.reporting.iter() {
+            if in_flight.cancelled.is_none()
+                && behind(&in_flight.snapshot)
+                && !ids.contains(&in_flight.snapshot.ids.id)
+            {
+                let _ = ids.push(in_flight.snapshot.ids.id);
+            }
+        }
+        ids
     }
 
     /// Remove entries that every subscription has already reported on.
@@ -2487,6 +2560,68 @@ mod tests {
         drop(in_flight);
 
         assert_eq!(ids_of(&subs, 1), [1]);
+    }
+
+    /// `wait_changes_reported` waits for every subscription to report the
+    /// changes made before the call, except one whose report failed.
+    #[test]
+    fn wait_changes_reported_waits_for_each_report() {
+        use crate::utils::futures::{select, Either};
+        use core::pin::pin;
+
+        let subs: Subscriptions<2> = Subscriptions::new();
+        let subs_bufs: SubscriptionsBuffers<2> = SubscriptionsBuffers::new();
+        let now = Instant::now();
+
+        for peer in [10, 11] {
+            let mut rctx = add_sub(&subs, &subs_bufs, now, 1, peer, 1, 60);
+            rctx.set_keep();
+        }
+
+        // Nothing changed: nothing to wait for.
+        assert!(block_on(async {
+            matches!(
+                select(
+                    pin!(subs.wait_changes_reported()),
+                    pin!(core::future::ready(()))
+                )
+                .await,
+                Either::First(_)
+            )
+        }));
+
+        subs.notify_attr_changed(1, 2, 3);
+        let mut waiter = pin!(subs.wait_changes_reported());
+        let pending = |waiter: core::pin::Pin<&mut _>| {
+            block_on(async {
+                matches!(
+                    select(waiter, pin!(core::future::ready(()))).await,
+                    Either::Second(_)
+                )
+            })
+        };
+        assert!(pending(waiter.as_mut()));
+
+        let later = now + Duration::from_secs(2);
+        // One subscription reports the change.
+        {
+            let mut rctx = subs
+                .report(later, 0, KeepAlive::Default, false, &subs_bufs)
+                .unwrap();
+            assert!(rctx.should_report_attr(1, 2, 3));
+            rctx.set_keep();
+        }
+        assert!(pending(waiter.as_mut()));
+
+        // The other cannot deliver it: its subscriber is not listening.
+        {
+            let mut rctx = subs
+                .report(later, 0, KeepAlive::Default, false, &subs_bufs)
+                .unwrap();
+            assert!(rctx.should_report_attr(1, 2, 3));
+            rctx.set_keep_retry();
+        }
+        assert!(!pending(waiter.as_mut()));
     }
 
     #[test]

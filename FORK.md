@@ -1,0 +1,17 @@
+# Monofin fork of rs-matter
+
+`main` tracks [project-chip/rs-matter](https://github.com/project-chip/rs-matter) unchanged.
+`monofin` is upstream `main` with the branches below merged; the Monofin Matter bridges
+(matter-bridge-rs and its consumers) pin a commit of `monofin`.
+
+Each branch is based on upstream `main` and kept upstream-shaped, so it can be offered as
+its own pull request:
+
+| Branch | What it adds |
+| --- | --- |
+| `dynamic-bridged-endpoints` | `SharedDynamicNode`: endpoints added or removed while the node serves, reported to subscribers (live bridged devices) |
+| `strict-fabric-storage` | Opt-in `strict-fabric-storage` and `max-group-endpoints-per-fabric-128` in node-core |
+| `im-reporting` | Exact changed-attribute tracking, concurrent subscription reporters, a `latency` log target and standalone acks for slow writes and invokes |
+
+To move to a newer upstream: update `main`, rebase each branch onto it, and rebuild
+`monofin` by merging them again.

@@ -21,6 +21,7 @@ mod attributes;
 mod aux_acl;
 mod commands;
 mod commissioning_window;
+mod dynamic_endpoints;
 mod events;
 mod fan_control;
 mod gen_diag;

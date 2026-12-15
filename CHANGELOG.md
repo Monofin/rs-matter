@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+* New: `SharedDynamicNode`, a `DynamicNode` that a running data model serves while endpoints are added to or removed from it, e.g. by a Matter Bridge exposing a newly bridged device without a restart. `add` and `remove` take the running data model's change notifier and report the endpoint's attributes and `Descriptor::PartsList` to the existing subscriptions
 * Breaking: `rs-matter-node-core` reports an error for each of its modules, rather than the legacy `Error`. `fabric.rs` and `acl.rs` report `FabricError`, `failsafe.rs` reports `FailSafeError`, and `CommissioningHandover::validate` reports `HandoverError`. Each converts to `Error`, so `?` into a `Result<_, Error>` still compiles (#716)
   * Breaking: the functions that only load or store report `PersistError`
   * Breaking: `Fabric::acl_add_init`, `Fabric::acl_update_init`, `FailSafe::disarm_with` and `CommissioningHandover::with_pending` return the error of the closure they are given.

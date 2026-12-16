@@ -456,7 +456,6 @@ impl<const N: usize> Subscriptions<N> {
             // on the first incremental report).
             Some((sub, buf, state.changed_attrs.watermark()))
         })?;
-        let oldest_change = None;
 
         Some(ReportContext {
             subscriptions: self,
@@ -465,7 +464,7 @@ impl<const N: usize> Subscriptions<N> {
             subscription_buffer: Some(buf),
             next_max_seen_attr_change_id,
             next_max_seen_event_number: event_numbers_watermark,
-            oldest_change,
+            oldest_change: core::cell::Cell::new(None),
             next_reported_at: now,
             next_retry_at: Instant::MIN,
             next_fail_count: 0,
@@ -630,16 +629,14 @@ impl<const N: usize> Subscriptions<N> {
         all: bool,
         buffers: &'s SubscriptionsBuffers<'a, N>,
     ) -> Option<ReportContext<'a, 's, N>> {
-        let (sub, buf, next_max_seen_attr_change_id, oldest_change) = self.with(buffers, |state, buffers| {
+        let (sub, buf, next_max_seen_attr_change_id) = self.with(buffers, |state, buffers| {
             let (sub, buf) =
                 state.report(now, event_numbers_watermark, keep_alive, all, buffers)?;
             let attr_change_ids_watermark = state.changed_attrs.watermark();
 
             debug!("About to report on subscription {:?}, details: max_seen_attr_change_id: {}, max_seen_event_number: {}, attr_change_ids_watermark: {}, event_numbers_watermark: {}", sub.ids(), sub.max_seen_attr_change_id, sub.max_seen_event_number, attr_change_ids_watermark, event_numbers_watermark);
 
-            let oldest_change = state.changed_attrs.oldest_since(sub.max_seen_attr_change_id);
-
-            Some((sub, buf, attr_change_ids_watermark, oldest_change))
+            Some((sub, buf, attr_change_ids_watermark))
         })?;
 
         Some(ReportContext {
@@ -649,7 +646,7 @@ impl<const N: usize> Subscriptions<N> {
             subscription_buffer: Some(buf),
             next_max_seen_attr_change_id,
             next_max_seen_event_number: event_numbers_watermark,
-            oldest_change,
+            oldest_change: core::cell::Cell::new(None),
             next_reported_at: now,
             next_retry_at: Instant::MIN,
             next_fail_count: 0,
@@ -1713,6 +1710,7 @@ impl ChangedAttrs {
 
     /// Returns `true` if the table contains at least one entry covering
     /// `(endpoint, cluster, attr)` with `change_id > since`.
+    #[cfg(test)]
     fn contains_since(
         &self,
         endpoint: EndptId,
@@ -1720,8 +1718,25 @@ impl ChangedAttrs {
         attr: AttrId,
         since: u64,
     ) -> bool {
+        self.recorded_since(endpoint, cluster, attr, since)
+            .is_some()
+    }
+
+    /// When the oldest entry covering `(endpoint, cluster, attr)` with
+    /// `change_id > since` was recorded, if there is one: `contains_since`,
+    /// with the time.
+    fn recorded_since(
+        &self,
+        endpoint: EndptId,
+        cluster: ClusterId,
+        attr: AttrId,
+        since: u64,
+    ) -> Option<Instant> {
         covering((endpoint, cluster, attr))
-            .any(|key| self.entries.get(&key).is_some_and(|(id, _)| *id > since))
+            .filter_map(|key| self.entries.get(&key))
+            .filter(|(id, _)| *id > since)
+            .map(|(_, recorded)| *recorded)
+            .min()
     }
 
     /// Returns `true` if the table contains at least one entry with
@@ -1739,16 +1754,6 @@ impl ChangedAttrs {
         }
 
         self.entries.retain(|_, (id, _)| *id > threshold);
-    }
-
-    /// When the oldest change with `change_id > since` that is still recorded
-    /// was recorded, for measuring how long changes wait to be reported.
-    fn oldest_since(&self, since: u64) -> Option<Instant> {
-        self.entries
-            .values()
-            .filter(|(id, _)| *id > since)
-            .map(|(_, recorded)| *recorded)
-            .min()
     }
 
     /// Drop every recorded change. Used when no subscriptions exist.
@@ -1831,9 +1836,11 @@ pub struct ReportContext<'a, 's, const N: usize> {
     /// This is captured here because the subscription's own `max_seen_event_number`
     /// is not updated until the report completes as it is until then still used.
     next_max_seen_event_number: EventNumber,
-    /// When the oldest attribute change this report carries was recorded, if it
-    /// carries any. Added for zigbee-matter-rs latency measurement.
-    oldest_change: Option<Instant>,
+    /// When the oldest attribute change this report actually carries was
+    /// recorded, as `should_report_attr` finds them: only changes on paths the
+    /// subscription selects count, and none for a report that sent nothing.
+    /// Added for zigbee-matter-rs latency measurement.
+    oldest_change: core::cell::Cell<Option<Instant>>,
     /// The next reported timestamp for the subscription,
     /// to be updated into it upon returning the subscription to the table.
     ///
@@ -1861,7 +1868,7 @@ impl<'a, 's, const N: usize> ReportContext<'a, 's, N> {
     /// When the oldest attribute change this report carries was recorded, if
     /// it carries any.
     pub fn oldest_change(&self) -> Option<Instant> {
-        self.oldest_change
+        self.oldest_change.get()
     }
 
     /// The gates on this report as they stood when it was taken up: when the
@@ -1917,14 +1924,24 @@ impl<'a, 's, const N: usize> ReportContext<'a, 's, N> {
             return true;
         }
 
-        self.subscriptions.state.lock(|state| {
-            state.borrow().changed_attrs.contains_since(
+        let recorded = self.subscriptions.state.lock(|state| {
+            state.borrow().changed_attrs.recorded_since(
                 endpoint_id,
                 cluster_id,
                 attr_id,
                 sub.max_seen_attr_change_id,
             )
-        })
+        });
+
+        if let Some(recorded) = recorded {
+            let oldest = self
+                .oldest_change
+                .get()
+                .map_or(recorded, |o| o.min(recorded));
+            self.oldest_change.set(Some(oldest));
+        }
+
+        recorded.is_some()
     }
 
     /// Return the maximum event number the subscription has seen so far.
@@ -3325,6 +3342,43 @@ mod tests {
             assert!(rctx.should_send_if_empty(KeepAlive::Default));
             rctx.set_keep();
         }
+    }
+
+    #[test]
+    fn a_report_measures_its_wait_from_the_changes_it_carries() {
+        let subs: Subscriptions<1> = Subscriptions::new();
+        let subs_bufs: SubscriptionsBuffers<1> = SubscriptionsBuffers::new();
+
+        let now = Instant::now();
+        {
+            let mut rctx = add_sub(&subs, &subs_bufs, now, 1, 10, 0, 20);
+            rctx.set_keep();
+        }
+
+        subs.notify_attr_changed(1, 2, 3);
+        subs.notify_attr_changed(4, 5, 6);
+
+        let rctx = subs
+            .report(
+                now + Duration::from_secs(1),
+                0,
+                KeepAlive::Default,
+                false,
+                &subs_bufs,
+            )
+            .unwrap();
+        // Nothing reported yet: no change to measure from.
+        assert_eq!(rctx.oldest_change(), None);
+
+        // A path the report does not carry leaves it so.
+        assert!(!rctx.should_report_attr(7, 8, 9));
+        assert_eq!(rctx.oldest_change(), None);
+
+        // Only the change the report carries counts, not the older one it skips.
+        assert!(rctx.should_report_attr(4, 5, 6));
+        let carried = unwrap!(rctx.oldest_change());
+        assert!(rctx.should_report_attr(1, 2, 3));
+        assert!(unwrap!(rctx.oldest_change()) <= carried);
     }
 
     #[test]

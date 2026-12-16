@@ -480,10 +480,14 @@ impl ExchangeState {
             && rx_proto.is_initiator() == matches!(self.role, Role::Responder(_))
     }
 
-    pub fn post_recv(&mut self, rx_plain: &PlainHdr, rx_proto: &ProtoHdr) -> Result<(), Error> {
-        self.mrp.post_recv(rx_plain, rx_proto)?;
-
-        Ok(())
+    /// On success, returns the outcome of our own message that the packet
+    /// acknowledges, if any.
+    pub fn post_recv(
+        &mut self,
+        rx_plain: &PlainHdr,
+        rx_proto: &ProtoHdr,
+    ) -> Result<Option<crate::mrp::Acknowledged>, Error> {
+        self.mrp.post_recv(rx_plain, rx_proto)
     }
 
     /// Prepare the (re)transmission of a message on this exchange; `msg_ctr` is as with

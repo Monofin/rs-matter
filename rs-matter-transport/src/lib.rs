@@ -115,6 +115,7 @@ pub mod plain_hdr;
 pub mod proto;
 pub mod proto_hdr;
 pub mod session;
+pub mod stats;
 
 pub use buffers::{MatterBuffers, UdpBuffer, DEFAULT_LARGE_BUFFER_POOL_SIZE, UDP_BUFFER_SIZE};
 pub use host::TransportHost;

@@ -1102,6 +1102,7 @@ impl<const N: usize> SubscriptionsInner<N> {
             reported_at: Instant::MAX,
             retry_at: Instant::MIN,
             fail_count: 0,
+            peer_reported_at: Instant::MIN,
             max_seen_attr_change_id,
             // Start at 0 so the priming report delivers every event that was
             // already in the event buffer at subscribe time. The reader will
@@ -1224,11 +1225,23 @@ impl<const N: usize> SubscriptionsInner<N> {
 
     fn report_complete<'a>(
         &mut self,
-        sub: Subscription,
+        mut sub: Subscription,
         buffer: PooledBuffer<'a, SubscriptionBuffer, N>,
         buffers: &mut SubscriptionsBuffersInner<'a, N>,
         keep: bool,
     ) {
+        // The subscriber's other subscriptions were held behind this report
+        // (see `peer_in_flight`) until now.
+        let now = Instant::now();
+        sub.peer_reported_at = now;
+        for other in self.subscriptions.iter_mut() {
+            if other.ids.fab_idx == sub.ids.fab_idx
+                && other.ids.peer_node_id == sub.ids.peer_node_id
+            {
+                other.peer_reported_at = now;
+            }
+        }
+
         // Only the background report that owns a slot may clear it or consume
         // its cancellation. A priming report (which has no slot) can complete
         // while background reports are still in flight.
@@ -1419,6 +1432,10 @@ pub struct Subscription {
     /// Number of consecutive failed report attempts, driving the retry back-off.
     /// Reset to `0` on any successful report.
     fail_count: u8,
+    /// When the last report to this subscriber, on this or any other of its
+    /// subscriptions, completed; `Instant::MIN` before any did. Added for
+    /// zigbee-matter-rs report-wait statistics (see [`crate::stats`]).
+    peer_reported_at: Instant,
     /// The largest attribute change ID from the [`ChangedAttributes`] table this subscription
     /// has already reported on. Entries with a larger change ID represent pending changes the subscription still needs to emit.
     max_seen_attr_change_id: u64,
@@ -1845,6 +1862,26 @@ impl<'a, 's, const N: usize> ReportContext<'a, 's, N> {
     /// it carries any.
     pub fn oldest_change(&self) -> Option<Instant> {
         self.oldest_change
+    }
+
+    /// The gates on this report as they stood when it was taken up: when the
+    /// subscriber's previous report completed, and when the subscription's
+    /// minimum interval and retry back-off ended.
+    pub fn gates(&self) -> crate::stats::Gates {
+        let sub = self.subscription();
+        let min_interval_end = if sub.reported_at == Instant::MAX {
+            Instant::MIN
+        } else {
+            sub.reported_at
+                .checked_add(Duration::from_secs(sub.min_int_secs as _))
+                .unwrap_or(Instant::MIN)
+        };
+
+        crate::stats::Gates {
+            earlier_report_done: sub.peer_reported_at,
+            min_interval_end,
+            retry_end: sub.retry_at,
+        }
     }
 
     /// Return the request of the subscription being reported on.

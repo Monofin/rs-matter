@@ -39,6 +39,7 @@ use crate::persist::{
     KvBlobStore, KvBlobStoreAccess, Persist, PersistError, PersistErrorCode, GROUP_DATA_COUNTER_KEY,
 };
 use crate::sc::{SessionParameters, DEFAULT_MAX_TCP_MESSAGE_SIZE};
+use crate::stats;
 use crate::utils::init::{init, Init, IntoFallibleInit};
 use crate::utils::storage::{ParseBuf, Vec, WriteBuf};
 use crate::utils::timers::{Duration, Instant};
@@ -323,6 +324,21 @@ impl Session {
 
     pub fn get_local_fabric_idx(&self) -> u8 {
         self.mode.fab_idx()
+    }
+
+    /// Report the outcome of one of our reliable messages to the delivery
+    /// observer, if one is installed (see [`stats`]).
+    fn record_delivery(&self, outcome: crate::mrp::Acknowledged, acknowledged: bool) {
+        if stats::observing() {
+            stats::record(&stats::Delivery {
+                fab_idx: self.get_local_fabric_idx(),
+                peer_node_id: self.peer_nodeid,
+                peer_addr: self.peer_addr,
+                elapsed: outcome.elapsed,
+                retransmissions: outcome.retransmissions,
+                acknowledged,
+            });
+        }
     }
 
     pub fn get_session_mode(&self) -> &SessionMode {
@@ -726,7 +742,9 @@ impl Session {
         if let Some(exch_index) = exch_index {
             let exch = unwrap!(self.exchanges[exch_index].as_mut());
 
-            exch.post_recv(&rx_header.plain, &rx_header.proto)?;
+            if let Some(acknowledged) = exch.post_recv(&rx_header.plain, &rx_header.proto)? {
+                self.record_delivery(acknowledged, true);
+            }
 
             Ok(false)
         } else {
@@ -937,12 +955,28 @@ impl Session {
             let retry_interval_ms = self.peer_retry_interval_ms();
             let exchange = unwrap!(self.exchanges[exchange_index].as_mut());
 
+            // The message given up on, should this send exhaust its attempts.
+            let pending = if stats::observing() {
+                exchange.mrp.pending()
+            } else {
+                None
+            };
+
             let result = exchange.pre_send(
                 &tx_header.plain,
                 &mut tx_header.proto,
                 ctr,
                 retry_interval_ms,
             );
+
+            if matches!(
+                result.as_ref().map_err(Error::code),
+                Err(ErrorCode::TxTimeout)
+            ) {
+                if let Some(pending) = pending {
+                    self.record_delivery(pending, false);
+                }
+            }
 
             if matches!(
                 result.as_ref().map_err(Error::code),

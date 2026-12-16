@@ -14,6 +14,7 @@ its own pull request:
 | `im-reporting` | Exact changed-attribute tracking, concurrent subscription reporters, a `latency` log target and standalone acks for slow writes and invokes |
 | `stack-report-handler` | `MatterStack` passes a `ReportDataHandler` through (`run_eth_with_reports`), for a node that is also a controller |
 | `wait-changes-reported` | `ImStats::wait_changes_reported`, so a bridge can send a new endpoint before listing it in PartsList (Apple Home snapshots it then) |
+| `delivery-stats` | Observers for per-peer statistics: each reliable message's acknowledgement time and retransmissions (transport `stats`), and each report's change wait with what held it (im `stats`). Based on `im-reporting` |
 
 To move to a newer upstream: update `main`, rebase each branch onto it, and rebuild
 `monofin` by merging them again.

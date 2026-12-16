@@ -104,6 +104,7 @@ pub mod events;
 pub mod expand;
 pub mod invoker;
 mod report;
+pub mod stats;
 pub mod subscriptions;
 
 /// The ID of the General Diagnostics cluster, and of its `BootReason` event.
@@ -1386,19 +1387,37 @@ where
                     .await;
 
                 // Modified for zigbee-matter-rs: how long the oldest change this
-                // report carried waited for a reporter, and how long the report
+                // report carried waited, what held it, and how long the report
                 // took until the subscriber acknowledged its last chunk.
-                #[cfg(feature = "log")]
                 if let Some(oldest) = rctx.oldest_change() {
+                    let (held_by, held_for) = rctx.gates().hold(oldest, started);
+                    let ids = rctx.subscription().ids();
+                    let report = stats::ReportWait {
+                        fab_idx: ids.fab_idx.get(),
+                        peer_node_id: ids.peer_node_id,
+                        subscription_id: ids.id,
+                        waited: started.max(oldest) - oldest,
+                        held_by,
+                        held_for,
+                        sent_and_acknowledged: Instant::now() - started,
+                        failed: result.is_err(),
+                    };
+
+                    #[cfg(feature = "log")]
                     ::log::info!(
                         target: "latency",
-                        "report node {:x} sub {}: change waited {} us, sent and acknowledged in {} us{}",
-                        rctx.subscription().ids().peer_node_id,
-                        rctx.subscription().ids().id,
-                        (started - oldest).as_micros(),
-                        (Instant::now() - started).as_micros(),
-                        if result.is_err() { " (failed)" } else { "" }
+                        "report fab {} node {:x} sub {}: change waited {} us ({}: {} us), sent and acknowledged in {} us{}",
+                        report.fab_idx,
+                        report.peer_node_id,
+                        report.subscription_id,
+                        report.waited.as_micros(),
+                        report.held_by.as_str(),
+                        report.held_for.as_micros(),
+                        report.sent_and_acknowledged.as_micros(),
+                        if report.failed { " (failed)" } else { "" }
                     );
+
+                    stats::record(&report);
                 }
 
                 match result {

@@ -141,6 +141,8 @@ pub struct RetransEntry {
     msg_ctr: Option<u32>,
     /// The retransmission counter
     counter: u16,
+    /// When the message was first transmitted.
+    first_sent: Instant,
 }
 
 impl RetransEntry {
@@ -149,6 +151,7 @@ impl RetransEntry {
             base_delay_interval_ms: Self::base_interval_ms(base_delay_interval_ms),
             msg_ctr,
             counter: 0,
+            first_sent: Instant::now(),
         }
     }
 
@@ -271,6 +274,15 @@ pub struct ReliableMessage {
     pub(crate) received_at: Option<Instant>,
 }
 
+/// A reliable message the peer acknowledged.
+#[derive(Debug, Clone, Copy)]
+pub struct Acknowledged {
+    /// From its first transmission until the acknowledgement.
+    pub elapsed: Duration,
+    /// How many times it was retransmitted.
+    pub retransmissions: u16,
+}
+
 impl ReliableMessage {
     pub fn new() -> Self {
         Default::default()
@@ -357,6 +369,15 @@ impl ReliableMessage {
         Ok(())
     }
 
+    /// The reliable message awaiting acknowledgement, if any: how long since
+    /// its first transmission, and how many retransmissions it has had.
+    pub(crate) fn pending(&self) -> Option<Acknowledged> {
+        self.retrans.as_ref().map(|entry| Acknowledged {
+            elapsed: entry.first_sent.elapsed(),
+            retransmissions: entry.counter,
+        })
+    }
+
     /// Set the counter of the message prepared with `pre_send` and no counter, as it
     /// gets one right before it is sent. Nothing to do if the message is not reliable.
     pub(crate) fn update_msg_ctr(&mut self, msg_ctr: u32) {
@@ -379,7 +400,16 @@ impl ReliableMessage {
     /// - there can be only one pending ACK per exchange (so this is per-exchange)
     /// - there can be only one pending retransmission per exchange (so this is per-exchange)
     /// - duplicate detection should happen per session (obviously), so that part is per-session
-    pub fn post_recv(&mut self, rx_plain: &PlainHdr, rx_proto: &ProtoHdr) -> Result<(), Error> {
+    ///
+    /// On success, returns the outcome of our own message that the packet
+    /// acknowledges, if any.
+    pub fn post_recv(
+        &mut self,
+        rx_plain: &PlainHdr,
+        rx_proto: &ProtoHdr,
+    ) -> Result<Option<Acknowledged>, Error> {
+        let mut acknowledged = None;
+
         if let Some(ack_msg_ctr) = rx_proto.get_ack() {
             // Handle received Acks
             if let Some(entry) = &self.retrans {
@@ -394,6 +424,11 @@ impl ReliableMessage {
                     // a duplicate.
                     Err(ErrorCode::Duplicate)?;
                 }
+
+                acknowledged = Some(Acknowledged {
+                    elapsed: entry.first_sent.elapsed(),
+                    retransmissions: entry.counter,
+                });
 
                 self.retrans = None;
                 self.ack = None;
@@ -415,7 +450,7 @@ impl ReliableMessage {
 
         self.received_at = Some(Instant::now());
 
-        Ok(())
+        Ok(acknowledged)
     }
 }
 
@@ -635,6 +670,25 @@ mod tests {
         unwrap!(mrp.post_recv(&plain(6), &rx_proto));
         assert!(!mrp.is_retrans_pending());
         assert!(mrp.ack.is_none());
+    }
+
+    /// The acknowledgement reports how many retransmissions the message took,
+    /// and nothing is reported for a packet that acknowledges nothing of ours.
+    #[test]
+    fn post_recv_reports_the_acknowledged_message() {
+        let mut mrp = ReliableMessage::new();
+        assert!(unwrap!(mrp.post_recv(&plain(4), &proto(true))).is_none());
+
+        unwrap!(mrp.pre_send(&plain(20), &mut proto(true), Some(20), 300));
+        unwrap!(mrp.pre_send(&plain(20), &mut proto(true), Some(20), 300));
+        unwrap!(mrp.pre_send(&plain(20), &mut proto(true), Some(20), 300));
+        assert_eq!(unwrap!(mrp.pending()).retransmissions, 2);
+
+        let mut rx_proto = proto(false);
+        rx_proto.set_ack(Some(20));
+        let acknowledged = unwrap!(unwrap!(mrp.post_recv(&plain(5), &rx_proto)));
+        assert_eq!(acknowledged.retransmissions, 2);
+        assert!(mrp.pending().is_none());
     }
 
     /// A message prepared without its counter is numbered right before it is sent.
